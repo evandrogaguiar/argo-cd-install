@@ -1,0 +1,278 @@
+## Argo CD - Production Values (HA with Autoscaling + AWS ALB)
+## Referência: https://github.com/argoproj/argo-helm/tree/main/charts/argo-cd
+
+## ---------------------------------------------------------------
+## GLOBAL
+## ---------------------------------------------------------------
+global:
+  # Domínio principal do ArgoCD - ALTERE para o seu domínio
+  domain: argocd.example.com
+
+  # Logging em formato JSON para facilitar integração com ferramentas de observabilidade
+  logging:
+    format: json
+    level: info
+
+  # Afinidade padrão para anti-afinidade entre pods
+  affinity:
+    podAntiAffinity: soft
+    nodeAffinity:
+      type: hard
+      matchExpressions:
+        - key: kubernetes.io/os
+          operator: In
+          values:
+            - linux
+
+  # Node selector padrão
+  nodeSelector:
+    kubernetes.io/os: linux
+
+  # Limitar histórico de revisões
+  revisionHistoryLimit: 3
+
+  # Adicionar annotations do Prometheus em todos os services de métricas
+  addPrometheusAnnotations: true
+
+  # Network policies (habilitar em produção)
+  networkPolicy:
+    create: true
+    defaultDenyIngress: false
+
+## ---------------------------------------------------------------
+## CONFIGS
+## ---------------------------------------------------------------
+configs:
+  params:
+    # Necessário para SSL termination no ALB
+    server.insecure: true
+
+  cm:
+    # Habilitar admin local (desabilitar após configurar SSO)
+    admin.enabled: true
+
+    # Timeout de reconciliação
+    timeout.reconciliation: "180s"
+    timeout.reconciliation.jitter: "60s"
+
+    # Status badge (útil para dashboards)
+    statusbadge.enabled: "true"
+
+    # Exec no UI (desabilitar em produção se não necessário)
+    exec.enabled: "false"
+
+    # URL do ArgoCD (usado em notificações e links)
+    url: "https://argocd.example.com"
+
+  rbac:
+    # Política RBAC padrão - sem acesso por padrão
+    policy.default: ""
+    policy.csv: |
+      # Exemplo: conceder acesso admin ao grupo 'platform-team'
+      g, platform-team, role:admin
+
+## ---------------------------------------------------------------
+## REDIS HA
+## ---------------------------------------------------------------
+redis-ha:
+  enabled: true
+  # Requer pelo menos 3 worker nodes
+  hardAntiAffinity: true
+  haproxy:
+    enabled: true
+    hardAntiAffinity: true
+    metrics:
+      enabled: true
+  persistentVolume:
+    enabled: false
+  redis:
+    config:
+      save: '""'
+  topologySpreadConstraints:
+    enabled: false
+
+# Desabilitar redis standalone (usa redis-ha)
+redis:
+  enabled: false
+
+## ---------------------------------------------------------------
+## APPLICATION CONTROLLER
+## ---------------------------------------------------------------
+controller:
+  replicas: 1
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+      interval: "30s"
+
+  # PDB para garantir disponibilidade durante rolling updates
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+## ---------------------------------------------------------------
+## ARGO CD SERVER
+## ---------------------------------------------------------------
+server:
+  # Autoscaling habilitado para HA
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 5
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+      interval: "30s"
+
+  # PDB para garantir disponibilidade
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+  ## ----- INGRESS AWS ALB -----
+  ingress:
+    enabled: true
+    controller: aws
+    ingressClassName: alb
+    annotations:
+      # Esquema do ALB: internal (recomendado para produção) ou internet-facing
+      alb.ingress.kubernetes.io/scheme: internal
+      # Target type IP para melhor performance com pods
+      alb.ingress.kubernetes.io/target-type: ip
+      # Protocolo backend HTTP (TLS termina no ALB)
+      alb.ingress.kubernetes.io/backend-protocol: HTTP
+      # Portas de escuta
+      alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80}, {"HTTPS":443}]'
+      # Redirect HTTP -> HTTPS
+      alb.ingress.kubernetes.io/ssl-redirect: "443"
+      # ARN do certificado ACM - ALTERE para o seu certificado
+      alb.ingress.kubernetes.io/certificate-arn: "arn:aws:acm:us-east-1:123456789012:certificate/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+      # Health check
+      alb.ingress.kubernetes.io/healthcheck-path: /healthz
+      alb.ingress.kubernetes.io/healthcheck-protocol: HTTP
+      # Grupo do ALB (compartilhar ALB entre múltiplos ingresses)
+      alb.ingress.kubernetes.io/group.name: argocd
+      # Tags para o ALB
+      alb.ingress.kubernetes.io/tags: "Environment=production,Team=platform"
+    aws:
+      serviceType: ClusterIP
+      backendProtocolVersion: GRPC
+
+## ---------------------------------------------------------------
+## REPO SERVER
+## ---------------------------------------------------------------
+repoServer:
+  # Autoscaling habilitado para HA
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 5
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+      interval: "30s"
+
+  # PDB para garantir disponibilidade
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+## ---------------------------------------------------------------
+## APPLICATIONSET CONTROLLER
+## ---------------------------------------------------------------
+applicationSet:
+  replicas: 2
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+      interval: "30s"
+
+  # PDB para garantir disponibilidade
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+## ---------------------------------------------------------------
+## DEX (SSO)
+## ---------------------------------------------------------------
+dex:
+  enabled: true
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+## ---------------------------------------------------------------
+## NOTIFICATIONS
+## ---------------------------------------------------------------
+notifications:
+  enabled: true
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+## ---------------------------------------------------------------
+## CRDs
+## ---------------------------------------------------------------
+crds:
+  install: true
+  keep: true
+  annotations:
+    argocd.argoproj.io/sync-options: "ServerSideApply=true"
